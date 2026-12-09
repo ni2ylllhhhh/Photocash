@@ -1,7 +1,7 @@
 import { useState, useRef, useMemo, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { ref, query, orderByKey, limitToLast, onValue } from "firebase/database";
-import { contentDb } from "../firebase";
+import { contentDb, contentFirebaseConfig } from "../firebase";
 import { Post } from "../types";
 import { useUser } from "../context/UserContext";
 import { useSettings } from "../context/SettingsContext";
@@ -20,6 +20,7 @@ import {
   useEngagementTick,
 } from "../utils/postEngagement";
 import { compareNewestFirst, safeCacheList } from "../utils/sortByNewest";
+import { fetchRtdbLast, normalizePostEntry } from "../utils/rtdbFast";
 import {
   ArrowLeft,
   Ellipsis,
@@ -99,76 +100,106 @@ export function ProfilePage() {
       }
     } catch {}
 
-    // Fetch only the latest batch from user_posts for sub-second loading
-    const userPostsQuery = query(
-      ref(contentDb, `user_posts/${user.id}`),
-      orderByKey(),
-      limitToLast(postLimit)
-    );
-    const unsubscribeUserPosts = onValue(userPostsQuery, (snapshot) => {
-      const data = snapshot.val() || {};
+    let active = true;
+    let receivedLive = false;
+
+    const applyUserPosts = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
       const nowMs = Date.now();
-      const list: Post[] = Object.entries(data).map(([id, val]: [string, any]) => ({
-        id,
-        authorId: val.authorId || user.id,
-        authorName: val.authorName || user.name,
-        authorUsername: val.authorUsername || user.username,
-        authorPhoto: val.authorPhoto || user.photo,
-        caption: val.caption ?? "",
-        imageUrl: val.imageUrl || "",
-        createdAt: val.createdAt || 0,
-        likes: val.likes || {},
-        stars: val.stars || 0,
-        starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-        comments: val.comments || {},
-      }));
+      const list: Post[] = [];
+      if (data && typeof data === "object") {
+        for (const [id, val] of Object.entries(data)) {
+          const norm = normalizePostEntry(id, val);
+          if (norm) list.push({ ...norm, authorId: norm.authorId || user.id });
+        }
+      }
       list.sort((a, b) => compareNewestFirst(a, b, nowMs));
       setUserSpecificPosts(list);
       if (list.length > 0) {
         setPostsLoading(false);
         setNeedsFallback(false);
         safeCacheList(`pc_user_posts_v2_${user.id}`, list, 12);
-      } else {
+      } else if (fromLive) {
         try {
           sessionStorage.removeItem(`pc_user_posts_v2_${user.id}`);
         } catch {}
         setNeedsFallback(true);
       }
-    });
+    };
 
-    return () => unsubscribeUserPosts();
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, `user_posts/${user.id}`, postLimit, 4500)
+      .then((restData) => {
+        if (!active || receivedLive) return;
+        if (restData && typeof restData === "object") {
+          applyUserPosts(restData, false);
+        } else {
+          setNeedsFallback(true);
+        }
+      })
+      .catch(() => {});
+
+    // Fetch only the latest batch from user_posts for sub-second loading
+    const userPostsQuery = query(
+      ref(contentDb, `user_posts/${user.id}`),
+      orderByKey(),
+      limitToLast(postLimit)
+    );
+    const unsubscribeUserPosts = onValue(
+      userPostsQuery,
+      (snapshot) => {
+        applyUserPosts(snapshot.val() || {}, true);
+      },
+      () => {
+        if (active) setPostsLoading(false);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribeUserPosts();
+    };
   }, [user?.id, postLimit]);
 
   // Only query global posts if user_posts/${user.id} is empty (legacy accounts)
   useEffect(() => {
     if (!needsFallback || !user?.id) return;
-    const pRef = query(ref(contentDb, "posts"), orderByKey(), limitToLast(25));
-    const unsubscribeFeed = onValue(pRef, (snapshot) => {
-      const data = snapshot.val() || {};
+    let active = true;
+    const applyFallback = (data: Record<string, any> | null) => {
+      if (!active) return;
       const nowMs = Date.now();
-      const list: Post[] = Object.entries(data)
-        .filter(([, val]: [string, any]) => val?.authorId === user.id)
-        .map(([id, val]: [string, any]) => ({
-          id,
-          authorId: val.authorId || "",
-          authorName: val.authorName || "Unknown user",
-          authorUsername: val.authorUsername || "user",
-          authorPhoto:
-            val.authorPhoto ||
-            "https://ui-avatars.com/api/?name=U&background=f2295b&color=fff&size=128&bold=true",
-          caption: val.caption ?? "",
-          imageUrl: val.imageUrl || "",
-          createdAt: val.createdAt || 0,
-          likes: val.likes || {},
-          stars: val.stars || 0,
-          starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-          comments: val.comments || {},
-        }));
+      const list: Post[] = [];
+      if (data && typeof data === "object") {
+        for (const [id, val] of Object.entries(data)) {
+          if (val && typeof val === "object" && val.authorId === user.id) {
+            const norm = normalizePostEntry(id, val);
+            if (norm) list.push(norm);
+          }
+        }
+      }
       list.sort((a, b) => compareNewestFirst(a, b, nowMs));
       setFallbackPosts(list);
       setPostsLoading(false);
-    });
-    return () => unsubscribeFeed();
+    };
+
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "posts", 25, 4500)
+      .then((d) => {
+        if (d) applyFallback(d);
+      })
+      .catch(() => {});
+
+    const pRef = query(ref(contentDb, "posts"), orderByKey(), limitToLast(25));
+    const unsubscribeFeed = onValue(
+      pRef,
+      (snapshot) => applyFallback(snapshot.val() || {}),
+      () => {
+        if (active) setPostsLoading(false);
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribeFeed();
+    };
   }, [needsFallback, user?.id]);
 
   // Seamlessly load older posts as user scrolls down

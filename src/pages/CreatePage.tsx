@@ -1,13 +1,14 @@
 import React, { useState, useRef, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { ref, push, set, runTransaction, serverTimestamp } from "firebase/database";
-import { contentDb, userDb } from "../firebase";
+import { ref, push, runTransaction, serverTimestamp, set } from "firebase/database";
+import { contentDb, userDb, contentFirebaseConfig } from "../firebase";
 import { User } from "../types";
 import { useUser } from "../context/UserContext";
 import { useSettings } from "../context/SettingsContext";
 import { LayoutShell } from "../components/Navigation";
 import { formatUSDT, uploadImageToImgbb } from "../utils";
 import { safeCacheList } from "../utils/sortByNewest";
+import { writeRtdbFast } from "../utils/rtdbFast";
 import { ArrowLeft, X, Image as ImageIcon, LoaderCircle } from "lucide-react";
 
 export function CreatePage() {
@@ -19,6 +20,7 @@ export function CreatePage() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const preUploadPromiseRef = useRef<Promise<string> | null>(null);
+  const compressedFallbackRef = useRef<string>("");
   const selectionTokenRef = useRef(0);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -49,6 +51,7 @@ export function CreatePage() {
     setErrorMessage("");
     setSelectedFile(file);
     setPreUploading(true);
+    compressedFallbackRef.current = "";
     if (previewUrl) {
       try {
         URL.revokeObjectURL(previewUrl);
@@ -60,7 +63,12 @@ export function CreatePage() {
     // Immediately start compressing/uploading in background the moment photo is selected
     const task = uploadImageToImgbb(
       file,
-      settings.imgbbKeys || settings.imgbbKey
+      settings.imgbbKeys || settings.imgbbKey,
+      (compressed) => {
+        if (selectionTokenRef.current === token) {
+          compressedFallbackRef.current = compressed;
+        }
+      }
     ).finally(() => {
       if (selectionTokenRef.current === token) {
         setPreUploading(false);
@@ -75,29 +83,61 @@ export function CreatePage() {
     setErrorMessage("");
 
     try {
-      // 1. Use pre-started upload promise (or start now if not present)
+      // 1. Use pre-started upload promise (with fast 1.6s cap once compressed JPEG is ready)
       const uploadTask =
         preUploadPromiseRef.current ||
-        uploadImageToImgbb(selectedFile, settings.imgbbKeys || settings.imgbbKey);
-      const uploadedUrl = await uploadTask;
+        uploadImageToImgbb(selectedFile, settings.imgbbKeys || settings.imgbbKey, (c) => {
+          compressedFallbackRef.current = c;
+        });
+
+      const uploadedUrl = await Promise.race([
+        uploadTask,
+        new Promise<string>((resolve) => {
+          window.setTimeout(() => {
+            if (compressedFallbackRef.current) {
+              resolve(compressedFallbackRef.current);
+            } else {
+              uploadTask.then(resolve).catch(() => resolve(""));
+            }
+          }, 1600);
+        }),
+      ]);
+
+      if (!uploadedUrl) {
+        throw new Error("Could not prepare image. Please try again.");
+      }
 
       if (isStory) {
         const storyRef = push(ref(contentDb, "stories"));
+        const storyKey = storyRef.key!;
         const now = Date.now();
-        await set(storyRef, {
-          id: storyRef.key,
+        const storySdkPayload = {
+          id: storyKey,
           authorId: user.id,
           authorName: user.name,
           authorPhoto: user.photo,
           imageUrl: uploadedUrl,
           createdAt: serverTimestamp(),
-        });
+        };
+        const storyRestPayload = {
+          ...storySdkPayload,
+          createdAt: { ".sv": "timestamp" },
+        };
+
+        await writeRtdbFast(
+          contentDb,
+          contentFirebaseConfig.databaseURL,
+          `stories/${storyKey}`,
+          storySdkPayload,
+          storyRestPayload
+        );
+
         try {
           const raw = sessionStorage.getItem("pc_cached_stories_v3");
           const prev = raw ? JSON.parse(raw) : [];
           const next = [
             {
-              id: storyRef.key,
+              id: storyKey,
               authorId: user.id,
               authorName: user.name,
               authorPhoto: user.photo,
@@ -113,9 +153,10 @@ export function CreatePage() {
         const now = Date.now();
         const todayKey = new Date().toISOString().slice(0, 10);
         const postRef = push(ref(contentDb, "posts"));
+        const postKey = postRef.key!;
 
-        const postPayload = {
-          id: postRef.key,
+        const postSdkPayload = {
+          id: postKey,
           authorId: user.id,
           authorName: user.name,
           authorUsername: user.username,
@@ -124,10 +165,14 @@ export function CreatePage() {
           imageUrl: uploadedUrl,
           createdAt: serverTimestamp(),
         };
+        const postRestPayload = {
+          ...postSdkPayload,
+          createdAt: { ".sv": "timestamp" },
+        };
 
         let creditedReward = 0;
 
-        // 2. Write post & user_posts immediately in parallel; run heavy user reward transaction in background
+        // 2. Write post & user_posts immediately via REST+SDK race; run reward transaction in background
         const rewardTask = runTransaction(
           ref(userDb, `users/${user.id}`),
           (current: User | null) => {
@@ -178,16 +223,28 @@ export function CreatePage() {
           .catch(() => {});
 
         await Promise.all([
-          set(postRef, postPayload),
-          set(ref(contentDb, `user_posts/${user.id}/${postRef.key}`), postPayload),
+          writeRtdbFast(
+            contentDb,
+            contentFirebaseConfig.databaseURL,
+            `posts/${postKey}`,
+            postSdkPayload,
+            postRestPayload
+          ),
+          writeRtdbFast(
+            contentDb,
+            contentFirebaseConfig.databaseURL,
+            `user_posts/${user.id}/${postKey}`,
+            postSdkPayload,
+            postRestPayload
+          ),
         ]);
         void rewardTask;
 
         // Optimistically prepend to session caches so Home & Profile immediately show newest post at #1
         try {
           const optimisticPost = {
-            ...postPayload,
-            id: postRef.key || "",
+            ...postSdkPayload,
+            id: postKey,
             createdAt: now,
             likes: {},
             stars: 0,

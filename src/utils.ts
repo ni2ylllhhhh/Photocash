@@ -412,17 +412,20 @@ function drawScaledToDataUrl(
   if (!ctx) return "";
   ctx.drawImage(source, 0, 0, width, height);
   let dataUrl = canvas.toDataURL("image/jpeg", quality);
-  // Instant sub-3ms quality step-down from existing canvas if photo is dense (> ~38KB binary)
-  if (dataUrl.length > 52000 && quality > 0.52) {
-    dataUrl = canvas.toDataURL("image/jpeg", 0.52);
+  // Instant sub-3ms adaptive quality step-down so photo stays compact (~20-35KB)
+  if (dataUrl.length > 38000 && quality > 0.48) {
+    dataUrl = canvas.toDataURL("image/jpeg", 0.48);
+  }
+  if (dataUrl.length > 50000) {
+    dataUrl = canvas.toDataURL("image/jpeg", 0.36);
   }
   return dataUrl;
 }
 
 export async function compressImageToDataUrl(
   file: File,
-  maxDim = 680,
-  quality = 0.68
+  maxDim = 560,
+  quality = 0.62
 ): Promise<string> {
   // Fast off-thread decode when supported
   if (typeof createImageBitmap === "function") {
@@ -470,13 +473,44 @@ export const DEFAULT_IMGBB_KEYS = [
   "ba2d5677268f9b2dc7ff89bb2f5d33f8",
 ];
 
-// Remember rate-limited / blocked ImgBB keys temporarily so subsequent uploads skip them immediately
+// Remember rate-limited / blocked ImgBB keys temporarily (in-memory + localStorage) so subsequent uploads skip them in 0ms
+const IMGBB_COOLDOWN_KEY = "pc_imgbb_cooldown_v1";
 const failedImgbbKeysUntil = new Map<string, number>();
+
+function loadPersistedCooldowns() {
+  if (failedImgbbKeysUntil.size > 0) return;
+  try {
+    const raw = localStorage.getItem(IMGBB_COOLDOWN_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const now = Date.now();
+    if (parsed && typeof parsed === "object") {
+      for (const [k, until] of Object.entries(parsed)) {
+        if (typeof until === "number" && until > now) {
+          failedImgbbKeysUntil.set(k, until);
+        }
+      }
+    }
+  } catch {}
+}
+
+function markImgbbKeyFailed(key: string, ttlMs: number) {
+  const until = Date.now() + ttlMs;
+  failedImgbbKeysUntil.set(key, until);
+  try {
+    const obj: Record<string, number> = {};
+    const now = Date.now();
+    for (const [k, v] of failedImgbbKeysUntil.entries()) {
+      if (v > now) obj[k] = v;
+    }
+    localStorage.setItem(IMGBB_COOLDOWN_KEY, JSON.stringify(obj));
+  } catch {}
+}
 
 async function trySingleImgbbUpload(
   key: string,
   base64Data: string,
-  timeoutMs = 2200
+  timeoutMs = 1400
 ): Promise<string> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -490,36 +524,41 @@ async function trySingleImgbbUpload(
     });
     if (!res.ok) {
       if (res.status === 400 || res.status === 403 || res.status === 429) {
-        failedImgbbKeysUntil.set(key, Date.now() + 5 * 60 * 1000);
+        markImgbbKeyFailed(key, 10 * 60 * 1000);
       }
       throw new Error(`Upload HTTP ${res.status}`);
     }
     const json = await res.json();
     const hostedUrl = json?.data?.display_url || json?.data?.url;
     if (!hostedUrl) {
-      failedImgbbKeysUntil.set(key, Date.now() + 5 * 60 * 1000);
+      markImgbbKeyFailed(key, 10 * 60 * 1000);
       throw new Error("No URL returned");
     }
     return hostedUrl;
   } catch (err) {
     if (!failedImgbbKeysUntil.has(key)) {
-      failedImgbbKeysUntil.set(key, Date.now() + 60 * 1000);
+      markImgbbKeyFailed(key, 2 * 60 * 1000);
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    window.clearTimeout(timeoutId);
   }
 }
 
 export async function uploadImageToImgbb(
   file: File,
-  userApiKey?: string | string[]
+  userApiKey?: string | string[],
+  onCompressed?: (dataUrl: string) => void
 ): Promise<string> {
-  // 1. Single-pass fast client-side compression (~18-35KB crisp mobile photo)
-  const compressedDataUrl = await compressImageToDataUrl(file, 680, 0.68);
+  // 1. Single-pass fast client-side compression (~18-32KB crisp mobile photo)
+  const compressedDataUrl = await compressImageToDataUrl(file, 560, 0.62);
+  if (onCompressed && compressedDataUrl) {
+    onCompressed(compressedDataUrl);
+  }
   const base64Data = compressedDataUrl.replace(/^data:image\/\w+;base64,/, "");
 
   // 2. Gather keys and skip any currently on rate-limit/error cooldown
+  loadPersistedCooldowns();
   const extraKeys = Array.isArray(userApiKey)
     ? userApiKey
     : userApiKey
@@ -536,11 +575,11 @@ export async function uploadImageToImgbb(
     return compressedDataUrl;
   }
 
-  // 3. Single fast parallel race (up to 3 keys simultaneously, 2.2s cap)
+  // 3. Single fast parallel race (up to 3 keys simultaneously, 1.4s max cap)
   const candidates = [...allKeys].sort(() => Math.random() - 0.5).slice(0, 3);
   try {
     const fastUrl = await Promise.any(
-      candidates.map((k) => trySingleImgbbUpload(k, base64Data, 2200))
+      candidates.map((k) => trySingleImgbbUpload(k, base64Data, 1400))
     );
     if (fastUrl) return fastUrl;
   } catch {

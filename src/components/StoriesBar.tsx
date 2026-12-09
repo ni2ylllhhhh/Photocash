@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { ref, query, orderByKey, limitToLast, onValue } from "firebase/database";
-import { contentDb } from "../firebase";
+import { contentDb, contentFirebaseConfig } from "../firebase";
 import { Story } from "../types";
 import { useUser } from "../context/UserContext";
 import { VerifiedBadge } from "./VerifiedBadge";
 import { formatTimeAgo, generateAvatar } from "../utils";
 import { compareNewestFirst, safeCacheList } from "../utils/sortByNewest";
+import { fetchRtdbLast, normalizeStoryEntry } from "../utils/rtdbFast";
 import { Plus, X, ChevronLeft, ChevronRight, LoaderCircle } from "lucide-react";
 
 interface StoryGroup {
@@ -20,7 +21,7 @@ interface StoryGroup {
 }
 
 export function StoriesBar() {
-  const [storyQueryLimit, setStoryQueryLimit] = useState(50);
+  const [storyQueryLimit, setStoryQueryLimit] = useState(16);
   const [groupLimit, setGroupLimit] = useState(15);
   const [loadingMore, setLoadingMore] = useState(false);
   const [totalFetchedCount, setTotalFetchedCount] = useState(0);
@@ -31,7 +32,7 @@ export function StoriesBar() {
       const cached = sessionStorage.getItem("pc_cached_stories_v3");
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
+        if (Array.isArray(parsed) && parsed.length > 0) {
           return [...parsed].sort((a, b) => compareNewestFirst(a, b));
         }
       }
@@ -44,36 +45,63 @@ export function StoriesBar() {
   const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
 
   useEffect(() => {
-    // Load only the latest batch from Firebase initially to keep Firebase load minimal
+    let active = true;
+    let receivedLive = false;
+
+    const applyStoriesData = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
+      const entries = data && typeof data === "object" ? Object.entries(data) : [];
+      setTotalFetchedCount(entries.length);
+
+      const now = Date.now();
+      const list: Story[] = [];
+      for (const [id, s] of entries) {
+        const normalized = normalizeStoryEntry(id, s, now);
+        if (normalized) list.push(normalized);
+      }
+      list.sort((a, b) => compareNewestFirst(a, b, now));
+
+      if (list.length > 0 || fromLive) {
+        setStories(list);
+        setLoadingMore(false);
+        if (list.length > 0) {
+          safeCacheList("pc_cached_stories_v3", list, 20);
+        }
+      }
+    };
+
+    // 1. Fast REST fetch so stories load cleanly without blocking feed WebSocket
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "stories", storyQueryLimit, 5500)
+      .then((restData) => {
+        if (!active || receivedLive) return;
+        if (restData && typeof restData === "object") {
+          applyStoriesData(restData, false);
+        } else {
+          setLoadingMore(false);
+        }
+      })
+      .catch(() => {});
+
+    // 2. Real-time SDK listener
     const storiesQuery = query(
       ref(contentDb, "stories"),
       orderByKey(),
       limitToLast(storyQueryLimit)
     );
-    const unsubscribe = onValue(storiesQuery, (snapshot) => {
-      const data = snapshot.val() || {};
-      const entries = Object.entries(data);
-      setTotalFetchedCount(entries.length);
-
-      const now = Date.now();
-      const list: Story[] = entries
-        .map(([id, s]: [string, any]) => ({
-          id: s?.id || id,
-          authorId: s?.authorId || "",
-          authorName: s?.authorName || "User",
-          authorPhoto:
-            s?.authorPhoto || generateAvatar(s?.authorName || "U", s?.authorId || id),
-          imageUrl: s?.imageUrl || "",
-          createdAt: Math.min(Number(s?.createdAt) || 0, now),
-        }))
-        .filter((s) => Boolean(s.imageUrl))
-        .sort((a, b) => compareNewestFirst(a, b, now));
-
-      setStories(list);
-      setLoadingMore(false);
-      safeCacheList("pc_cached_stories_v3", list, 50);
-    });
-    return () => unsubscribe();
+    const unsubscribe = onValue(
+      storiesQuery,
+      (snapshot) => {
+        applyStoriesData(snapshot.val() || {}, true);
+      },
+      () => {
+        if (active) setLoadingMore(false);
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [storyQueryLimit]);
 
   // Group stories by author: one card per user, ordered with newest poster first

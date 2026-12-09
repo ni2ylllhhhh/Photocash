@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { ref, query, orderByKey, limitToLast, get } from "firebase/database";
-import { contentDb, userDb, userFirebaseConfig } from "../firebase";
+import { contentDb, userDb, contentFirebaseConfig, userFirebaseConfig } from "../firebase";
 import { Post } from "../types";
 import { useUser } from "../context/UserContext";
 import { LayoutShell } from "../components/Navigation";
@@ -11,6 +11,7 @@ import { CommentModal } from "../components/CommentModal";
 import { formatCompactNumber, generateAvatar } from "../utils";
 import { getProfileFollowersCount, useEngagementTick } from "../utils/postEngagement";
 import { compareNewestFirst } from "../utils/sortByNewest";
+import { fetchRtdbLast, normalizePostEntry } from "../utils/rtdbFast";
 import {
   ArrowLeft,
   Search,
@@ -153,9 +154,19 @@ export function SearchPage() {
 
     async function loadFastSeeds() {
       try {
-        const [postsSnap, usersSnap] = await Promise.all([
-          get(query(ref(contentDb, "posts"), orderByKey(), limitToLast(80))),
-          get(query(ref(userDb, "users"), orderByKey(), limitToLast(60))),
+        const [postsVal, usersVal] = await Promise.all([
+          Promise.race([
+            get(query(ref(contentDb, "posts"), orderByKey(), limitToLast(60)))
+              .then((s) => (s.exists() ? s.val() : null))
+              .catch(() => null),
+            fetchRtdbLast(contentFirebaseConfig.databaseURL, "posts", 60, 4500),
+          ]),
+          Promise.race([
+            get(query(ref(userDb, "users"), orderByKey(), limitToLast(60)))
+              .then((s) => (s.exists() ? s.val() : null))
+              .catch(() => null),
+            fetchRtdbLast(userFirebaseConfig.databaseURL, "users", 60, 4500),
+          ]),
         ]);
 
         if (!active) return;
@@ -163,22 +174,13 @@ export function SearchPage() {
         const map = new Map<string, SearchableUser>();
 
         // Extract posts for Posts tab + real active creators
-        const postsVal = postsSnap.val() || {};
-        const postList: Post[] = Object.entries(postsVal).map(([id, val]: [string, any]) => ({
-          id,
-          authorId: val.authorId || "",
-          authorName: val.authorName || "Unknown user",
-          authorUsername: val.authorUsername || "user",
-          authorPhoto:
-            val.authorPhoto || generateAvatar(val.authorName || "U", val.authorId || id),
-          caption: val.caption ?? "",
-          imageUrl: val.imageUrl || "",
-          createdAt: val.createdAt || 0,
-          likes: val.likes || {},
-          stars: val.stars || 0,
-          starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-          comments: val.comments || {},
-        }));
+        const postList: Post[] = [];
+        if (postsVal && typeof postsVal === "object") {
+          for (const [id, val] of Object.entries(postsVal)) {
+            const norm = normalizePostEntry(id, val);
+            if (norm) postList.push(norm);
+          }
+        }
 
         const nowMs = Date.now();
         postList.sort((a, b) => compareNewestFirst(a, b, nowMs));
@@ -208,20 +210,21 @@ export function SearchPage() {
         }
 
         // Merge recent users from userDb
-        const usersVal = usersSnap.val() || {};
-        for (const [uid, val] of Object.entries(usersVal)) {
-          const mapped = mapRawUser(uid, val);
-          if (!mapped) continue;
-          const existing = map.get(mapped.id);
-          if (existing) {
-            map.set(mapped.id, {
-              ...mapped,
-              hasRealPost: existing.hasRealPost,
-              postCount: Math.max(mapped.postCount || 0, existing.postCount || 0),
-              photo: isRealCustomPhoto(mapped.photo) ? mapped.photo : existing.photo,
-            });
-          } else {
-            map.set(mapped.id, mapped);
+        if (usersVal && typeof usersVal === "object") {
+          for (const [uid, val] of Object.entries(usersVal)) {
+            const mapped = mapRawUser(uid, val);
+            if (!mapped) continue;
+            const existing = map.get(mapped.id);
+            if (existing) {
+              map.set(mapped.id, {
+                ...mapped,
+                hasRealPost: existing.hasRealPost,
+                postCount: Math.max(mapped.postCount || 0, existing.postCount || 0),
+                photo: isRealCustomPhoto(mapped.photo) ? mapped.photo : existing.photo,
+              });
+            } else {
+              map.set(mapped.id, mapped);
+            }
           }
         }
 

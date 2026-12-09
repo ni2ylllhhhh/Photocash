@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { ref, onValue, query, orderByKey, limitToLast } from "firebase/database";
-import { userDb, contentDb } from "../firebase";
+import { userDb, contentDb, contentFirebaseConfig, userFirebaseConfig } from "../firebase";
 import { User, Post } from "../types";
 import { useUser } from "../context/UserContext";
 import { LayoutShell } from "../components/Navigation";
@@ -15,6 +15,7 @@ import {
   useEngagementTick,
 } from "../utils/postEngagement";
 import { compareNewestFirst, safeCacheList } from "../utils/sortByNewest";
+import { fetchRtdbLast, fetchRtdbNode, normalizePostEntry } from "../utils/rtdbFast";
 import {
   ArrowLeft,
   UserCheck,
@@ -125,25 +126,47 @@ export function UserProfilePage() {
     } catch {}
     if (!hasCachedProfile) setLoading(true);
 
-    const uRef = ref(userDb, `users/${id}`);
-    const unsubscribe = onValue(uRef, (snap) => {
-      const val = snap.val() as User | null;
+    let activeProfile = true;
+    let receivedLiveProfile = false;
+
+    const applyProfile = (val: User | null, fromLive: boolean) => {
+      if (!activeProfile) return;
+      if (fromLive) receivedLiveProfile = true;
       setProfile(val);
       setLoading(false);
       if (val) {
         try {
-          // Strip heavy history array before caching profile metadata
           const { history: _omitHistory, ...lightProfile } = val as User & { history?: unknown };
           sessionStorage.setItem(`pc_user_profile_v1_${id}`, JSON.stringify(lightProfile));
         } catch {}
-      } else {
+      } else if (fromLive) {
         try {
           sessionStorage.removeItem(`pc_user_profile_v1_${id}`);
           sessionStorage.removeItem(`pc_user_posts_v2_${id}`);
         } catch {}
       }
-    });
-    return () => unsubscribe();
+    };
+
+    fetchRtdbNode<User>(userFirebaseConfig.databaseURL, `users/${id}`, 4500)
+      .then((restUser) => {
+        if (activeProfile && !receivedLiveProfile && restUser) {
+          applyProfile(restUser, false);
+        }
+      })
+      .catch(() => {});
+
+    const uRef = ref(userDb, `users/${id}`);
+    const unsubscribe = onValue(
+      uRef,
+      (snap) => applyProfile(snap.val() as User | null, true),
+      () => {
+        if (activeProfile) setLoading(false);
+      }
+    );
+    return () => {
+      activeProfile = false;
+      unsubscribe();
+    };
   }, [id]);
 
   useEffect(() => {
@@ -159,75 +182,103 @@ export function UserProfilePage() {
       }
     } catch {}
 
-    const userPostsQuery = query(
-      ref(contentDb, `user_posts/${id}`),
-      orderByKey(),
-      limitToLast(postLimit)
-    );
-    const unsubscribeUserPosts = onValue(userPostsQuery, (snapshot) => {
-      const data = snapshot.val() || {};
+    let active = true;
+    let receivedLive = false;
+
+    const applyUserPosts = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
       const nowMs = Date.now();
-      const list: Post[] = Object.entries(data).map(([pid, val]: [string, any]) => ({
-        id: pid,
-        authorId: val.authorId || id,
-        authorName: val.authorName || "Unknown user",
-        authorUsername: val.authorUsername || "user",
-        authorPhoto: val.authorPhoto || "",
-        caption: val.caption ?? "",
-        imageUrl: val.imageUrl || "",
-        createdAt: val.createdAt || 0,
-        likes: val.likes || {},
-        stars: val.stars || 0,
-        starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-        comments: val.comments || {},
-      }));
+      const list: Post[] = [];
+      if (data && typeof data === "object") {
+        for (const [pid, val] of Object.entries(data)) {
+          const norm = normalizePostEntry(pid, val);
+          if (norm) list.push({ ...norm, authorId: norm.authorId || id });
+        }
+      }
       list.sort((a, b) => compareNewestFirst(a, b, nowMs));
       setUserSpecificPosts(list);
       if (list.length > 0) {
         setPostsLoading(false);
         setNeedsFallback(false);
         safeCacheList(`pc_user_posts_v2_${id}`, list, 12);
-      } else {
+      } else if (fromLive) {
         try {
           sessionStorage.removeItem(`pc_user_posts_v2_${id}`);
         } catch {}
         setNeedsFallback(true);
       }
-    });
+    };
 
-    return () => unsubscribeUserPosts();
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, `user_posts/${id}`, postLimit, 4500)
+      .then((restData) => {
+        if (!active || receivedLive) return;
+        if (restData && typeof restData === "object") {
+          applyUserPosts(restData, false);
+        } else {
+          setNeedsFallback(true);
+        }
+      })
+      .catch(() => {});
+
+    const userPostsQuery = query(
+      ref(contentDb, `user_posts/${id}`),
+      orderByKey(),
+      limitToLast(postLimit)
+    );
+    const unsubscribeUserPosts = onValue(
+      userPostsQuery,
+      (snapshot) => applyUserPosts(snapshot.val() || {}, true),
+      () => {
+        if (active) setPostsLoading(false);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribeUserPosts();
+    };
   }, [id, postLimit]);
 
   // Conditional fallback only when user_posts/${id} is empty
   useEffect(() => {
     if (!needsFallback || !id) return;
-    const pRef = query(ref(contentDb, "posts"), orderByKey(), limitToLast(25));
-    const unsubscribeFeed = onValue(pRef, (snapshot) => {
-      const data = snapshot.val() || {};
+    let active = true;
+    const applyFallback = (data: Record<string, any> | null) => {
+      if (!active) return;
       const nowMs = Date.now();
-      const list: Post[] = Object.entries(data)
-        .filter(([, val]: [string, any]) => val?.authorId === id)
-        .map(([pid, val]: [string, any]) => ({
-          id: pid,
-          authorId: val.authorId || "",
-          authorName: val.authorName || "Unknown user",
-          authorUsername: val.authorUsername || "user",
-          authorPhoto:
-            val.authorPhoto ||
-            "https://ui-avatars.com/api/?name=U&background=f2295b&color=fff&size=128&bold=true",
-          caption: val.caption ?? "",
-          imageUrl: val.imageUrl || "",
-          createdAt: val.createdAt || 0,
-          likes: val.likes || {},
-          stars: val.stars || 0,
-          starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-          comments: val.comments || {},
-        }));
+      const list: Post[] = [];
+      if (data && typeof data === "object") {
+        for (const [pid, val] of Object.entries(data)) {
+          if (val && typeof val === "object" && val.authorId === id) {
+            const norm = normalizePostEntry(pid, val);
+            if (norm) list.push(norm);
+          }
+        }
+      }
       list.sort((a, b) => compareNewestFirst(a, b, nowMs));
       setFallbackPosts(list);
       setPostsLoading(false);
-    });
-    return () => unsubscribeFeed();
+    };
+
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "posts", 25, 4500)
+      .then((d) => {
+        if (d) applyFallback(d);
+      })
+      .catch(() => {});
+
+    const pRef = query(ref(contentDb, "posts"), orderByKey(), limitToLast(25));
+    const unsubscribeFeed = onValue(
+      pRef,
+      (snapshot) => applyFallback(snapshot.val() || {}),
+      () => {
+        if (active) setPostsLoading(false);
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribeFeed();
+    };
   }, [needsFallback, id]);
 
   useEffect(() => {

@@ -1,13 +1,14 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { ref, get, push, set, runTransaction, onValue } from "firebase/database";
-import { userDb, contentDb } from "../firebase";
+import { ref, get, push, set, runTransaction, onValue, query, orderByKey, limitToLast } from "firebase/database";
+import { userDb, contentDb, contentFirebaseConfig, userFirebaseConfig } from "../firebase";
 import { useUser } from "../context/UserContext";
 import { useSettings } from "../context/SettingsContext";
 import { LayoutShell } from "../components/Navigation";
 import { formatUSDT, sendTelegramBotMessage, escapeHtml } from "../utils";
 import { resolveBotToken } from "../utils/tokenVault";
 import { hasSuspiciousFarmPattern } from "../utils/securityShield";
+import { fetchRtdbNode } from "../utils/rtdbFast";
 import { ArrowLeft, Check, Info, ArrowUpRight, ShieldAlert } from "lucide-react";
 import { User, Withdrawal, BKASH_LOGO_URL, NAGAD_LOGO_URL, BINANCE_LOGO_URL } from "../types";
 
@@ -119,25 +120,39 @@ export function CashOutPage() {
 
   useEffect(() => {
     if (!user?.id) return;
-    const wRef = ref(userDb, "withdrawals");
-    const unsubscribe = onValue(wRef, (snap) => {
-      const data = snap.val() || {};
+    let active = true;
+    const countFromMap = (data: Record<string, any> | null) => {
+      if (!active || !data) return;
       const list: Withdrawal[] = Object.values(data);
-      const userList = list.filter((w) => w.uid === user.id);
+      const userList = list.filter((w) => w && w.uid === user.id);
       const count = userList.filter((w) => w.status !== "rejected").length;
       setValidWithdrawCount(count);
-    });
-    return () => unsubscribe();
+    };
+
+    fetchRtdbNode<Record<string, any>>(userFirebaseConfig.databaseURL, "withdrawals", 4500)
+      .then((d) => countFromMap(d))
+      .catch(() => {});
+
+    const wRef = ref(userDb, "withdrawals");
+    const unsubscribe = onValue(
+      wRef,
+      (snap) => countFromMap(snap.val() || {}),
+      () => {}
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [user?.id]);
 
   useEffect(() => {
     if (!user?.id) return;
-    const pRef = ref(contentDb, "posts");
-    const unsubscribe = onValue(pRef, (snap) => {
-      const data = snap.val() || {};
+    let active = true;
+    const sumStars = (data: Record<string, any> | null) => {
+      if (!data || typeof data !== "object") return 0;
       let sum = 0;
       Object.values(data).forEach((val: any) => {
-        if (val && val.authorId === user.id) {
+        if (val && typeof val === "object" && (!val.authorId || val.authorId === user.id)) {
           const s =
             typeof val.starsCount === "number"
               ? val.starsCount
@@ -149,9 +164,45 @@ export function CashOutPage() {
           sum += s;
         }
       });
-      setPostsStarsCount(sum);
-    });
-    return () => unsubscribe();
+      return sum;
+    };
+
+    fetchRtdbNode<Record<string, any>>(
+      contentFirebaseConfig.databaseURL,
+      `user_posts/${user.id}`,
+      4500
+    )
+      .then((d) => {
+        if (active && d) setPostsStarsCount(sumStars(d));
+      })
+      .catch(() => {});
+
+    const upRef = ref(contentDb, `user_posts/${user.id}`);
+    let fallbackUnsub: (() => void) | null = null;
+    const unsubscribe = onValue(
+      upRef,
+      (snap) => {
+        const data = snap.val();
+        if (data && typeof data === "object") {
+          setPostsStarsCount(sumStars(data));
+        } else if (!fallbackUnsub) {
+          const pRef = query(ref(contentDb, "posts"), orderByKey(), limitToLast(60));
+          fallbackUnsub = onValue(
+            pRef,
+            (pSnap) => {
+              setPostsStarsCount(sumStars(pSnap.val() || {}));
+            },
+            () => {}
+          );
+        }
+      },
+      () => {}
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+      if (fallbackUnsub) fallbackUnsub();
+    };
   }, [user?.id]);
 
   const balance = user?.balance ?? 0;

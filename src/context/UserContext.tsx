@@ -7,7 +7,7 @@ import React, {
   useState,
 } from "react";
 import { ref, get, set, update, onValue, runTransaction, push } from "firebase/database";
-import { userDb, contentDb } from "../firebase";
+import { userDb, contentDb, userFirebaseConfig, contentFirebaseConfig } from "../firebase";
 import { User, Settings, defaultSettings } from "../types";
 import { useSettings } from "./SettingsContext";
 import {
@@ -23,6 +23,7 @@ import {
   verifyAndLockReferralSecurity,
   registerUserDeviceAndIp,
 } from "../utils/securityShield";
+import { fetchRtdbNode } from "../utils/rtdbFast";
 
 function getTodayKey() {
   return new Date().toISOString().slice(0, 10);
@@ -383,43 +384,103 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
         const userRef = ref(userDb, `users/${initial.id}`);
         let hadServerRecord = false;
+        let resolvedUserFromServer = false;
+
+        // Hard 2.5s safety timeout so AuthGate NEVER blocks HomePage posts on slow mobile connections
+        const safetyUnlockTimer = window.setTimeout(() => {
+          if (!resolvedUserFromServer) {
+            setUser((prev) => {
+              if (prev) return prev;
+              const nowTs = Date.now();
+              return {
+                id: initial.id,
+                user_id: initial.id,
+                name: initial.name,
+                username: initial.username,
+                photo: initial.photo,
+                bio: "",
+                balance: 0,
+                totalEarned: 0,
+                todayEarned: 0,
+                todayKey: getTodayKey(),
+                postCount: 0,
+                referrals: 0,
+                referredBy: referrerId || null,
+                createdAt: nowTs,
+              };
+            });
+            setLoading(false);
+          }
+        }, 2500);
 
         // Stream real-time updates immediately so UI never stalls
-        onValue(userRef, (snapshot) => {
-          if (snapshot.exists()) {
-            hadServerRecord = true;
-            const val = snapshot.val() as User;
-            setUser(val);
-            try {
-              localStorage.setItem("pc_cached_user", JSON.stringify(val));
-            } catch {}
-          } else if (hadServerRecord) {
-            // User was deleted from Admin Panel during active session
-            setUser(null);
-            try {
-              localStorage.removeItem("pc_cached_user");
-              sessionStorage.removeItem(`pc_user_posts_v2_${initial.id}`);
-              sessionStorage.removeItem(`pc_user_profile_v1_${initial.id}`);
-              sessionStorage.removeItem("pc_cached_posts_v2");
-              sessionStorage.removeItem("pc_cached_stories_v3");
-            } catch {}
+        onValue(
+          userRef,
+          (snapshot) => {
+            resolvedUserFromServer = true;
+            window.clearTimeout(safetyUnlockTimer);
+            if (snapshot.exists()) {
+              hadServerRecord = true;
+              const val = snapshot.val() as User;
+              setUser(val);
+              try {
+                localStorage.setItem("pc_cached_user", JSON.stringify(val));
+              } catch {}
+            } else if (hadServerRecord) {
+              // User was deleted from Admin Panel during active session
+              setUser(null);
+              try {
+                localStorage.removeItem("pc_cached_user");
+                sessionStorage.removeItem(`pc_user_posts_v2_${initial.id}`);
+                sessionStorage.removeItem(`pc_user_profile_v1_${initial.id}`);
+                sessionStorage.removeItem("pc_cached_posts_v2");
+                sessionStorage.removeItem("pc_cached_stories_v3");
+              } catch {}
+            }
+            setLoading(false);
+          },
+          () => {
+            window.clearTimeout(safetyUnlockTimer);
+            setLoading(false);
           }
-          setLoading(false);
-        });
+        );
 
-        const [snap, liveSettingsSnap] = await Promise.all([
-          get(userRef),
-          get(ref(contentDb, "settings")).catch(() => null),
+        const raceWithRestUser = Promise.race([
+          get(userRef)
+            .then((s) => (s.exists() ? (s.val() as Partial<User>) : null))
+            .catch(() => null),
+          fetchRtdbNode<Partial<User>>(
+            userFirebaseConfig.databaseURL,
+            `users/${initial.id}`,
+            3200
+          ),
         ]);
+
+        const raceWithRestSettings = Promise.race([
+          get(ref(contentDb, "settings"))
+            .then((s) => (s.exists() ? s.val() : null))
+            .catch(() => null),
+          fetchRtdbNode<Record<string, any>>(
+            contentFirebaseConfig.databaseURL,
+            "settings",
+            3200
+          ),
+        ]);
+
+        const [existingVal, liveSettingsVal] = await Promise.all([
+          raceWithRestUser,
+          raceWithRestSettings,
+        ]);
+        resolvedUserFromServer = true;
+        window.clearTimeout(safetyUnlockTimer);
+
         const liveSettings: Settings = {
           ...defaultSettings,
           ...settings,
-          ...(liveSettingsSnap && liveSettingsSnap.exists()
-            ? liveSettingsSnap.val()
+          ...(liveSettingsVal && typeof liveSettingsVal === "object"
+            ? liveSettingsVal
             : {}),
         };
-
-        const existingVal = snap.exists() ? (snap.val() as Partial<User>) : null;
         const isFullyRegistered = Boolean(
           existingVal &&
             typeof existingVal.createdAt === "number" &&

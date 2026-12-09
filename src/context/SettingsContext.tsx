@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { ref, onValue, update } from "firebase/database";
-import { contentDb } from "../firebase";
+import { contentDb, contentFirebaseConfig } from "../firebase";
 import { Settings, defaultSettings } from "../types";
+import { fetchRtdbNode } from "../utils/rtdbFast";
 
 interface SettingsContextValue {
   settings: Settings;
@@ -32,17 +33,42 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
-    const settingsRef = ref(contentDb, "settings");
-    const unsubscribe = onValue(settingsRef, (snapshot) => {
-      const data = snapshot.val() || {};
-      const merged = { ...defaultSettings, ...data };
+    let active = true;
+    let receivedLive = false;
+
+    const applySettings = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
+      const merged = { ...defaultSettings, ...(data || {}) };
       setSettings(merged);
       setLoading(false);
       try {
         localStorage.setItem("pc_cached_settings", JSON.stringify(merged));
       } catch {}
-    });
-    return () => unsubscribe();
+    };
+
+    fetchRtdbNode<Record<string, any>>(contentFirebaseConfig.databaseURL, "settings", 4000)
+      .then((restData) => {
+        if (active && !receivedLive && restData && typeof restData === "object") {
+          applySettings(restData, false);
+        }
+      })
+      .catch(() => {});
+
+    const settingsRef = ref(contentDb, "settings");
+    const unsubscribe = onValue(
+      settingsRef,
+      (snapshot) => {
+        applySettings(snapshot.val() || {}, true);
+      },
+      () => {
+        if (active) setLoading(false);
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const saveSettings = async (newSettings: Partial<Settings>) => {

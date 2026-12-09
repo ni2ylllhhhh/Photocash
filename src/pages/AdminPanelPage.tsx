@@ -16,6 +16,7 @@ import { useSettings } from "../context/SettingsContext";
 import { formatUSDT, formatTimeAgo, sendTelegramBotMessage, generateAvatar } from "../utils";
 import { resolveBotToken, encryptBotToken } from "../utils/tokenVault";
 import { compareNewestFirst, clearDeletedContentCaches } from "../utils/sortByNewest";
+import { fetchRtdbLast, normalizePostEntry, normalizeStoryEntry } from "../utils/rtdbFast";
 import { invalidateSearchCache } from "./SearchPage";
 import { AdminBroadcastTab } from "../components/AdminBroadcastTab";
 import {
@@ -1308,9 +1309,36 @@ function PostsTab() {
     };
   }, []);
 
-  // Load latest batch of posts using limitToLast so Admin Panel loads in < 500ms
+  // Load latest batch of posts using limitToLast + REST fallback so Admin Panel loads in < 500ms
   useEffect(() => {
+    let active = true;
+    let receivedLive = false;
     setPostsLoading(true);
+
+    const applyPosts = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
+      const now = Date.now();
+      const list: Post[] = [];
+      if (data && typeof data === "object") {
+        for (const [id, val] of Object.entries(data)) {
+          const norm = normalizePostEntry(id, val);
+          if (norm) list.push(norm);
+        }
+      }
+      list.sort((a, b) => compareNewestFirst(a, b, now));
+      setPosts(list);
+      setPostsLoading(false);
+    };
+
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "posts", fetchLimit, 6000)
+      .then((restData) => {
+        if (active && !receivedLive && restData && typeof restData === "object") {
+          applyPosts(restData, false);
+        }
+      })
+      .catch(() => {});
+
     const pQuery = query(
       ref(contentDb, "posts"),
       orderByKey(),
@@ -1318,37 +1346,47 @@ function PostsTab() {
     );
     const unsubscribe = onValue(
       pQuery,
-      (snap) => {
-        const data = snap.val() || {};
-        const now = Date.now();
-        const list: Post[] = Object.entries(data).map(([id, val]: [string, any]) => ({
-          id: val?.id || id,
-          authorId: String(val?.authorId || ""),
-          authorName: val?.authorName || "Unknown user",
-          authorUsername: val?.authorUsername || "user",
-          authorPhoto:
-            val?.authorPhoto ||
-            generateAvatar(val?.authorName || "U", String(val?.authorId || id)),
-          caption: val?.caption ?? "",
-          imageUrl: val?.imageUrl || "",
-          createdAt: Number(val?.createdAt) || 0,
-          likes: val?.likes || {},
-          stars: val?.stars || 0,
-          starsCount: val?.starsCount ?? (typeof val?.stars === "number" ? val.stars : 0),
-          comments: val?.comments || {},
-        }));
-        list.sort((a, b) => compareNewestFirst(a, b, now));
-        setPosts(list);
-        setPostsLoading(false);
-      },
-      () => setPostsLoading(false)
+      (snap) => applyPosts(snap.val() || {}, true),
+      () => {
+        if (active) setPostsLoading(false);
+      }
     );
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [fetchLimit]);
 
-  // Load stories batch for moderation
+  // Load stories batch for moderation with REST fallback
   useEffect(() => {
+    let active = true;
+    let receivedLive = false;
     setStoriesLoading(true);
+
+    const applyStories = (data: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
+      const now = Date.now();
+      const list: Story[] = [];
+      if (data && typeof data === "object") {
+        for (const [id, s] of Object.entries(data)) {
+          const norm = normalizeStoryEntry(id, s, now);
+          if (norm) list.push(norm);
+        }
+      }
+      list.sort((a, b) => compareNewestFirst(a, b, now));
+      setStories(list);
+      setStoriesLoading(false);
+    };
+
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "stories", storyLimit, 6000)
+      .then((restData) => {
+        if (active && !receivedLive && restData && typeof restData === "object") {
+          applyStories(restData, false);
+        }
+      })
+      .catch(() => {});
+
     const sQuery = query(
       ref(contentDb, "stories"),
       orderByKey(),
@@ -1356,26 +1394,15 @@ function PostsTab() {
     );
     const unsubscribe = onValue(
       sQuery,
-      (snap) => {
-        const data = snap.val() || {};
-        const now = Date.now();
-        const list: Story[] = Object.entries(data).map(([id, s]: [string, any]) => ({
-          id: s?.id || id,
-          authorId: String(s?.authorId || ""),
-          authorName: s?.authorName || "Unknown user",
-          authorPhoto:
-            s?.authorPhoto ||
-            generateAvatar(s?.authorName || "U", String(s?.authorId || id)),
-          imageUrl: s?.imageUrl || "",
-          createdAt: Number(s?.createdAt) || 0,
-        }));
-        list.sort((a, b) => compareNewestFirst(a, b, now));
-        setStories(list);
-        setStoriesLoading(false);
-      },
-      () => setStoriesLoading(false)
+      (snap) => applyStories(snap.val() || {}, true),
+      () => {
+        if (active) setStoriesLoading(false);
+      }
     );
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [storyLimit]);
 
   // Direct fast lookup when searching by numeric User ID (finds all posts of that user across entire DB)

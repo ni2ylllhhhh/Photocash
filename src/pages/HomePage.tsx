@@ -1,7 +1,7 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { ref, query, orderByKey, limitToLast, onValue } from "firebase/database";
-import { contentDb } from "../firebase";
+import { contentDb, contentFirebaseConfig } from "../firebase";
 import { Post } from "../types";
 import { useUser } from "../context/UserContext";
 import { useSettings } from "../context/SettingsContext";
@@ -13,12 +13,14 @@ import { AdBanner } from "../components/AdBanner";
 import { CommentModal } from "../components/CommentModal";
 import { getPostLikesCount } from "../utils/postEngagement";
 import { compareNewestFirst, safeCacheList } from "../utils/sortByNewest";
+import { fetchRtdbLast, normalizePostEntry } from "../utils/rtdbFast";
 import {
   Image as ImageIcon,
   Sparkles,
   ListChecks,
   Trophy,
   Gift,
+  RefreshCw,
 } from "lucide-react";
 
 const FEED_TABS = [
@@ -27,6 +29,18 @@ const FEED_TABS = [
   { label: "Top earners", Icon: Trophy },
   { label: "Rewards", Icon: Gift },
 ];
+
+function parsePostsMap(data: Record<string, any> | null | undefined): Post[] {
+  if (!data || typeof data !== "object") return [];
+  const now = Date.now();
+  const list: Post[] = [];
+  for (const [id, val] of Object.entries(data)) {
+    const normalized = normalizePostEntry(id, val);
+    if (normalized) list.push(normalized);
+  }
+  list.sort((a, b) => compareNewestFirst(a, b, now));
+  return list;
+}
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -38,7 +52,7 @@ export function HomePage() {
       const cached = sessionStorage.getItem("pc_cached_posts_v2");
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
+        if (Array.isArray(parsed) && parsed.length > 0) {
           return [...parsed].sort((a, b) => compareNewestFirst(a, b));
         }
       }
@@ -48,58 +62,101 @@ export function HomePage() {
   const [loading, setLoading] = useState(() => {
     try {
       const cached = sessionStorage.getItem("pc_cached_posts_v2");
-      return !cached || JSON.parse(cached).length === 0;
+      if (!cached) return true;
+      const parsed = JSON.parse(cached);
+      return !Array.isArray(parsed) || parsed.length === 0;
     } catch {
       return true;
     }
   });
+  const [fetchFailed, setFetchFailed] = useState(false);
   const [postLimit, setPostLimit] = useState(15);
+  const [reloadTick, setReloadTick] = useState(0);
   const [currentTab, setCurrentTab] = useState("For you");
   const [commentPost, setCommentPost] = useState<Post | null>(null);
 
+  const handleRetryFeed = useCallback(() => {
+    setFetchFailed(false);
+    setLoading(true);
+    setReloadTick((t) => t + 1);
+  }, []);
+
   useEffect(() => {
-    // Fetch latest 15 posts quickly using primary key index
+    let active = true;
+    let receivedLive = false;
+
+    const applyPostsData = (raw: Record<string, any> | null, fromLive: boolean) => {
+      if (!active) return;
+      if (fromLive) receivedLive = true;
+      const list = parsePostsMap(raw);
+      if (list.length > 0 || fromLive) {
+        setPosts(list);
+        setLoading(false);
+        setFetchFailed(false);
+        if (list.length > 0) {
+          safeCacheList("pc_cached_posts_v2", list, 8);
+          list.slice(0, 3).forEach((p) => {
+            if (p.imageUrl && !p.imageUrl.startsWith("data:")) {
+              const img = new Image();
+              img.src = p.imageUrl;
+            }
+          });
+        }
+      }
+    };
+
+    // 1. Instant REST fetch so posts appear in <600ms even if Firebase WebSocket handshake stalls
+    fetchRtdbLast(contentFirebaseConfig.databaseURL, "posts", postLimit, 6000)
+      .then((restData) => {
+        if (!active || receivedLive) return;
+        if (restData && typeof restData === "object") {
+          applyPostsData(restData, false);
+        } else {
+          // Wait briefly for SDK listener, or stop skeleton if empty
+          window.setTimeout(() => {
+            if (!active || receivedLive) return;
+            setLoading(false);
+            setPosts((prev) => {
+              if (prev.length === 0) setFetchFailed(true);
+              return prev;
+            });
+          }, 2000);
+        }
+      })
+      .catch(() => {});
+
+    // 2. Real-time Firebase SDK listener for live updates
     const postsQuery = query(
       ref(contentDb, "posts"),
       orderByKey(),
       limitToLast(postLimit)
     );
-    const unsubscribe = onValue(postsQuery, (snapshot) => {
-      const data = snapshot.val() || {};
-      const now = Date.now();
-      const list: Post[] = Object.entries(data).map(([id, val]: [string, any]) => ({
-        id,
-        authorId: val.authorId || "",
-        authorName: val.authorName || "Unknown user",
-        authorUsername: val.authorUsername || "user",
-        authorPhoto:
-          val.authorPhoto ||
-          "https://ui-avatars.com/api/?name=U&background=f2295b&color=fff&size=128&bold=true",
-        caption: val.caption ?? "",
-        imageUrl: val.imageUrl || "",
-        createdAt: val.createdAt || 0,
-        likes: val.likes || {},
-        stars: val.stars || 0,
-        starsCount: val.starsCount ?? (typeof val.stars === "number" ? val.stars : 0),
-        comments: val.comments || {},
-      }));
+    const unsubscribe = onValue(
+      postsQuery,
+      (snapshot) => {
+        applyPostsData(snapshot.val() || {}, true);
+      },
+      () => {
+        if (!active) return;
+        setLoading(false);
+        setPosts((prev) => {
+          if (prev.length === 0) setFetchFailed(true);
+          return prev;
+        });
+      }
+    );
 
-      list.sort((a, b) => compareNewestFirst(a, b, now));
+    // 3. Hard safety net so feed never spins forever
+    const safetyTimer = window.setTimeout(() => {
+      if (active) setLoading(false);
+    }, 6500);
 
-      setPosts(list);
-      setLoading(false);
-      safeCacheList("pc_cached_posts_v2", list, 8);
-
-      // Preload top visible images for instant, zero-delay rendering
-      list.slice(0, 3).forEach((p) => {
-        if (p.imageUrl) {
-          const img = new Image();
-          img.src = p.imageUrl;
-        }
-      });
-    });
-    return () => unsubscribe();
-  }, [postLimit]);
+    return () => {
+      active = false;
+      window.clearTimeout(safetyTimer);
+      unsubscribe();
+    };
+  }, [postLimit, reloadTick]);
 
   // Seamlessly load more posts as user scrolls down without showing any intrusive buttons or placeholders
   useEffect(() => {
@@ -222,19 +279,37 @@ export function HomePage() {
           ))}
         </div>
       ) : filteredPosts.length === 0 ? (
-        <div className="bg-white px-6 py-14 text-center">
-          <p className="text-[13px] font-semibold text-ink">No posts yet</p>
-          <p className="mt-1 text-[12px] text-muted">
-            Upload your first photo and start earning USDT.
-          </p>
-          <button
-            type="button"
-            onClick={() => navigate("/create")}
-            className="brand-grad mt-3 rounded-full px-4 py-1.5 text-[12px] font-bold text-white"
-          >
-            Create post
-          </button>
-        </div>
+        fetchFailed ? (
+          <div className="bg-white px-6 py-14 text-center">
+            <p className="text-[13px] font-semibold text-ink">
+              পোস্ট লোড করতে সমস্যা হয়েছে
+            </p>
+            <p className="mt-1 text-[12px] text-muted">
+              নেটওয়ার্ক ধীরগতির কারণে সার্ভার থেকে ডাটা আসেনি। আবার চেষ্টা করুন।
+            </p>
+            <button
+              type="button"
+              onClick={handleRetryFeed}
+              className="brand-grad mt-3 inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-[12px] font-bold text-white"
+            >
+              <RefreshCw size={13} /> পুনরায় চেষ্টা করুন
+            </button>
+          </div>
+        ) : (
+          <div className="bg-white px-6 py-14 text-center">
+            <p className="text-[13px] font-semibold text-ink">No posts yet</p>
+            <p className="mt-1 text-[12px] text-muted">
+              Upload your first photo and start earning USDT.
+            </p>
+            <button
+              type="button"
+              onClick={() => navigate("/create")}
+              className="brand-grad mt-3 rounded-full px-4 py-1.5 text-[12px] font-bold text-white"
+            >
+              Create post
+            </button>
+          </div>
+        )
       ) : (
         filteredPosts.map((post, index) => (
           <div key={post.id}>
